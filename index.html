@@ -635,6 +635,7 @@ html[data-theme="light"] .lolOv{ background:rgba(11,18,38,.5); } .lolOv.out{ opa
 
 <script src="https://www.gstatic.com/firebasejs/10.12.4/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.4/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.4/firebase-auth-compat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 
@@ -686,6 +687,73 @@ const firebaseConfig = {
 
 firebase.initializeApp(firebaseConfig);
 const db = firebase.firestore();
+/* === LOLA: вход через Firebase Auth (нужен строгим правилам). Остальной код приложения не менялся. === */
+const LOLA=(()=>{
+  const WORKER="https://lol-messenger-push.artemkakuz02.workers.dev/";
+  const hex=async s=>[...new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s)))].map(x=>x.toString(16).padStart(2,"0")).join("");
+  const email=async l=>(await hex("lol:"+l.toLowerCase())).slice(0,40)+"@lol.local";
+  const fbPass=(l,p)=>hex("lolpw:"+l.toLowerCase()+":"+p);
+  const A=()=>firebase.auth();
+  const NF=["auth/user-not-found","auth/invalid-credential","auth/invalid-login-credentials"];
+  async function ready(){
+    if(A().currentUser)return true;
+    return new Promise(r=>{let done=false;const t=setTimeout(()=>{if(!done){done=true;r(!!A().currentUser)}},4000);
+      const u=A().onAuthStateChanged(x=>{if(done)return;done=true;clearTimeout(t);u();r(!!x)})});
+  }
+  async function bind(uid){
+    const cu=A().currentUser;if(!cu)return;
+    const flag="lol_am_"+cu.uid;if(localStorage.getItem(flag)==="1")return;
+    const m=db.collection("authMap").doc(cu.uid);
+    let have=false;try{have=(await m.get()).exists}catch{}
+    if(!have){
+      const ref=db.collection("users").doc(uid),d=await ref.get(),au=d.exists?d.data().authUid:null;
+      if(au&&au!==cu.uid)throw new Error("Логин привязан к другому аккаунту входа");
+      const b=db.batch();b.set(m,{uid,at:Date.now()});if(!au)b.update(ref,{authUid:cu.uid});await b.commit();
+    }
+    localStorage.setItem(flag,"1");
+  }
+  return{
+    ready,bind,
+    // вызывать ПОСЛЕ успешной проверки пароля
+    async login(login,pass,uid){
+      const em=await email(login),fp=await fbPass(login,pass);
+      try{await A().signInWithEmailAndPassword(em,fp)}
+      catch(e){if(NF.includes(e.code))await A().createUserWithEmailAndPassword(em,fp);else throw e}
+      try{localStorage.setItem("lol_fb",JSON.stringify({l:login,p:fp}))}catch{}
+      await bind(uid);
+    },
+    // вызывать ПЕРЕД созданием документа пользователя
+    async signUp(login,pass){
+      const em=await email(login),fp=await fbPass(login,pass);
+      try{await A().createUserWithEmailAndPassword(em,fp)}
+      catch(e){
+        if(e.code!=="auth/email-already-in-use")throw e;
+        try{await A().signInWithEmailAndPassword(em,fp)}catch{throw new Error("Логин занят")}
+      }
+      try{localStorage.setItem("lol_fb",JSON.stringify({l:login,p:fp}))}catch{}
+    },
+    // тихое восстановление входа при открытии приложения
+    async restore(login,uid){
+      if(!await ready()){
+        try{const sv=JSON.parse(localStorage.getItem("lol_fb")||"null");
+          if(sv&&sv.l===login)await A().signInWithEmailAndPassword(await email(login),sv.p)}catch{}
+      }
+      if(!A().currentUser)return false;
+      try{await bind(uid)}catch{return false}
+      return true;
+    },
+    // вход по коду из LOL Auth (проверку делает Worker)
+    async codeLogin(code){
+      const r=await fetch(WORKER+"code-login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code})});
+      const j=await r.json().catch(()=>({}));
+      if(!r.ok||!j.token)throw new Error(j.error==="not_migrated"?"Сначала один раз войдите в этот аккаунт с паролем (в Мессенджере или LOL Auth)":(j.message||"Неверный код или код истёк"));
+      await A().signInWithCustomToken(j.token);
+      try{await bind(j.uid)}catch{}
+      return j.uid;
+    }
+  };
+})();
+
 
 // ============================================================
 // ПОМОЩНИКИ
@@ -768,6 +836,7 @@ document.getElementById('authBtn').addEventListener('click', async () => {
         const calc = await sha256Hex(`${login}:${pass}:${found.data.salt}`);
         if (calc !== found.data.passwordHash) throw new Error("Неверный пароль");
         
+        await LOLA.login(login, pass, found.uid);
         session = { uid: found.uid, login };
         safe.set("lolpay_session", JSON.stringify(session));
         me = await loadUserData(found.uid);
@@ -795,14 +864,17 @@ document.getElementById('regBtn').addEventListener('click', async () => {
         const exists = await findUserByLogin(login);
         if (exists) throw new Error("Логин занят");
         
+        await LOLA.signUp(login, pass);
         const uid = randId("u");
         const salt = randId("s");
         const passwordHash = await sha256Hex(`${login}:${pass}:${salt}`);
         
         await db.collection("users").doc(uid).set({
+            authUid: firebase.auth().currentUser.uid,
             login, nick: nick || login, avatar: defaultAvatar,
             salt, passwordHash, balance: 100, createdAt: Date.now()
         });
+        await LOLA.bind(uid);
         
         session = { uid, login };
         safe.set("lolpay_session", JSON.stringify(session));
@@ -1702,6 +1774,7 @@ setTimeout(cleanupExpired, 5000);
         try {
             const s = JSON.parse(saved);
             if (s.uid) {
+                if (!await LOLA.restore(s.login, s.uid)) throw new Error("no-auth");
                 me = await loadUserData(s.uid);
                 if (me) {
                     session = s;
